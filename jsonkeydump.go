@@ -658,6 +658,10 @@ func testCRLF(baseURL string, params []string) []string {
 
 func verifyCRLFHeader(headersResp, headerName, headerValue string) bool {
 	lines := strings.Split(headersResp, "\n")
+	headerNameLower := strings.ToLower(headerName)
+	headerValueLower := strings.ToLower(headerValue)
+	matchCount := 0
+
 	for _, line := range lines {
 		line = strings.TrimRight(line, "\r")
 		colonIdx := strings.Index(line, ":")
@@ -666,11 +670,52 @@ func verifyCRLFHeader(headersResp, headerName, headerValue string) bool {
 		}
 		name := strings.TrimSpace(strings.ToLower(line[:colonIdx]))
 		value := strings.TrimSpace(line[colonIdx+1:])
-		if name == headerName && strings.Contains(strings.ToLower(value), strings.ToLower(headerValue)) {
-			return true
+		valueLower := strings.ToLower(value)
+
+		if name != headerNameLower {
+			continue
+		}
+
+		// For injected headers: value must START with or EQUAL the expected value.
+		// A value like "https://host/?param=%0d%0aLocation: https://evil.com"
+		// contains our check value as substring but it's inside the original URL = FP.
+		if valueLower == headerValueLower {
+			matchCount++
+			continue
+		}
+
+		// Also accept if value starts with the expected value (server may append extras)
+		if strings.HasPrefix(valueLower, headerValueLower) {
+			matchCount++
+			continue
+		}
+
+		// If the check value appears but preceded by URL-like content (http://, ?param=, %0d, etc.)
+		// it's reflected inside a URL, not an injected header = FP
+		idx := strings.Index(valueLower, headerValueLower)
+		if idx > 0 {
+			before := valueLower[:idx]
+			if strings.Contains(before, "http") || strings.Contains(before, "%0d") ||
+				strings.Contains(before, "?") || strings.Contains(before, "&") ||
+				strings.Contains(before, "=") {
+				continue
+			}
+			matchCount++
 		}
 	}
-	return false
+
+	// For headers that normally exist (like Location), we need a DUPLICATE —
+	// original + our injected = 2+ occurrences. For headers that don't normally exist
+	// (X-Injected, Set-Cookie with our value), 1 occurrence is enough.
+	normalHeaders := map[string]bool{
+		"location": true, "content-type": true, "server": true,
+		"date": true, "content-length": true, "connection": true,
+	}
+
+	if normalHeaders[headerNameLower] {
+		return matchCount >= 2
+	}
+	return matchCount >= 1
 }
 
 func testRedirect(baseURL string, params []string) []string {
