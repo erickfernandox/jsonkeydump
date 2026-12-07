@@ -1030,15 +1030,16 @@ func detectPathTraversalSuccess(body, payload string) bool {
 	return false
 }
 
-// testSQLi uses differential detection: for each param individually,
-// send normal value (expect !500), single quote (expect 500), double quote (expect !500).
-// If only single quote triggers 500, it's likely SQL injection.
+// testSQLi uses cluster-first differential detection:
+// Phase 1: cluster all params with normal, single quote, double quote (3 requests per cluster)
+// Phase 2: if cluster triggers differential (single_quote=500), narrow down param-by-param
 func testSQLi(baseURL string, params []string) []string {
 	var results []string
 
-	for _, param := range params {
-		// Request 1: normal value
-		normalURL := montarURLRaw(baseURL, []string{param}, "efx123")
+	for _, cluster := range chunkSlice(params, clusterSize) {
+		// Phase 1: cluster test (3 requests)
+		// Request 1: all params with normal value
+		normalURL := montarURLRaw(baseURL, cluster, "efx123")
 		if normalURL == "" {
 			continue
 		}
@@ -1051,8 +1052,8 @@ func testSQLi(baseURL string, params []string) []string {
 			continue
 		}
 
-		// Request 2: single quote %27
-		sqliURL := montarURLRaw(baseURL, []string{param}, "%27")
+		// Request 2: all params with single quote
+		sqliURL := montarURLRaw(baseURL, cluster, "%27")
 		if sqliURL == "" {
 			continue
 		}
@@ -1066,8 +1067,8 @@ func testSQLi(baseURL string, params []string) []string {
 			continue
 		}
 
-		// Request 3: double quote %22 (must NOT be 500)
-		dquoteURL := montarURLRaw(baseURL, []string{param}, "%22")
+		// Request 3: all params with double quote
+		dquoteURL := montarURLRaw(baseURL, cluster, "%22")
 		if dquoteURL == "" {
 			continue
 		}
@@ -1078,19 +1079,66 @@ func testSQLi(baseURL string, params []string) []string {
 		dquoteStatus := extractStatusCode(dquoteHeaders)
 
 		if dquoteStatus == 500 {
-			// Both quotes cause 500 — likely generic input validation, not SQLi
 			continue
 		}
 
-		// Differential confirmed: ' = 500, " != 500, normal != 500
-		detail := fmt.Sprintf("param=%s | normal=%d, single_quote=500, double_quote=%d", param, normalStatus, dquoteStatus)
+		// Cluster hit! Phase 2: narrow down which param triggers it
+		for _, param := range cluster {
+			pNormalURL := montarURLRaw(baseURL, []string{param}, "efx123")
+			if pNormalURL == "" {
+				continue
+			}
+			pNormalHeaders, _, _, err := fetchFullResponse("GET", pNormalURL, "")
+			if err != nil {
+				continue
+			}
+			pNormalStatus := extractStatusCode(pNormalHeaders)
+			if pNormalStatus == 500 || pNormalStatus == 0 {
+				continue
+			}
 
-		// Bonus: check for SQL error strings in the 500 response body
+			pSqliURL := montarURLRaw(baseURL, []string{param}, "%27")
+			if pSqliURL == "" {
+				continue
+			}
+			pSqliHeaders, pSqliBody, _, err := fetchFullResponse("GET", pSqliURL, "")
+			if err != nil {
+				continue
+			}
+			pSqliStatus := extractStatusCode(pSqliHeaders)
+			if pSqliStatus != 500 {
+				continue
+			}
+
+			pDquoteURL := montarURLRaw(baseURL, []string{param}, "%22")
+			if pDquoteURL == "" {
+				continue
+			}
+			pDquoteHeaders, _, _, err := fetchFullResponse("GET", pDquoteURL, "")
+			if err != nil {
+				continue
+			}
+			pDquoteStatus := extractStatusCode(pDquoteHeaders)
+			if pDquoteStatus == 500 {
+				continue
+			}
+
+			detail := fmt.Sprintf("param=%s | normal=%d, single_quote=500, double_quote=%d", param, pNormalStatus, pDquoteStatus)
+			sqlErrors := detectSQLErrors(pSqliBody)
+			if sqlErrors != "" {
+				detail += " | " + sqlErrors
+			}
+			results = append(results, formatVuln("SQLi", "GET", pSqliURL, detail))
+			return results
+		}
+
+		// Cluster hit but no single param isolated — report cluster-level
+		detail := fmt.Sprintf("cluster=%d params | normal=%d, single_quote=500, double_quote=%d",
+			len(cluster), normalStatus, dquoteStatus)
 		sqlErrors := detectSQLErrors(sqliBody)
 		if sqlErrors != "" {
 			detail += " | " + sqlErrors
 		}
-
 		results = append(results, formatVuln("SQLi", "GET", sqliURL, detail))
 		return results
 	}
@@ -1146,8 +1194,7 @@ func detectSQLErrors(body string) string {
 	return ""
 }
 
-// testCmdInjection tests for OS command injection by injecting command separators
-// + `id` and checking for uid= pattern in response body.
+// testCmdInjection: cluster-first, then narrow down on hit.
 func testCmdInjection(baseURL string, params []string) []string {
 	var results []string
 
@@ -1158,17 +1205,13 @@ func testCmdInjection(baseURL string, params []string) []string {
 		"`id`",
 		"&&id",
 		"||id",
-		";id;",
-		"|id|",
-		"%3bid",
-		"%7cid",
-		"%24(id)",
 	}
 
-	for _, param := range params {
-		for _, rawPayload := range payloads {
-			encodedPayload := url.QueryEscape(rawPayload)
-			testURL := montarURLRaw(baseURL, []string{param}, encodedPayload)
+	// Phase 1: cluster test — all params with each payload
+	for _, rawPayload := range payloads {
+		encodedPayload := url.QueryEscape(rawPayload)
+		for _, cluster := range chunkSlice(params, clusterSize) {
+			testURL := montarURLRaw(baseURL, cluster, encodedPayload)
 			if testURL == "" {
 				continue
 			}
@@ -1178,18 +1221,43 @@ func testCmdInjection(baseURL string, params []string) []string {
 				continue
 			}
 
-			if detectCmdOutput(body) {
-				// Anti-FP: verify with harmless value — if uid= also appears, it's static content
-				cleanURL := montarURLRaw(baseURL, []string{param}, "efx123safe")
-				_, cleanBody, _, err := fetchFullResponse("GET", cleanURL, "")
-				if err == nil && detectCmdOutput(cleanBody) {
+			if !detectCmdOutput(body) {
+				continue
+			}
+
+			// Anti-FP: check baseline
+			cleanURL := montarURLRaw(baseURL, cluster, "efx123safe")
+			_, cleanBody, _, err := fetchFullResponse("GET", cleanURL, "")
+			if err == nil && detectCmdOutput(cleanBody) {
+				continue
+			}
+
+			// Phase 2: narrow down which param
+			for _, param := range cluster {
+				pURL := montarURLRaw(baseURL, []string{param}, encodedPayload)
+				if pURL == "" {
 					continue
 				}
-
-				results = append(results, formatVuln("Command-Injection", "GET", testURL,
-					fmt.Sprintf("param=%s payload=%q — id output detected in response", param, rawPayload)))
-				return results
+				_, pBody, _, err := fetchFullResponse("GET", pURL, "")
+				if err != nil {
+					continue
+				}
+				if detectCmdOutput(pBody) {
+					pCleanURL := montarURLRaw(baseURL, []string{param}, "efx123safe")
+					_, pCleanBody, _, err := fetchFullResponse("GET", pCleanURL, "")
+					if err == nil && detectCmdOutput(pCleanBody) {
+						continue
+					}
+					results = append(results, formatVuln("Command-Injection", "GET", pURL,
+						fmt.Sprintf("param=%s payload=%q — id output detected", param, rawPayload)))
+					return results
+				}
 			}
+
+			// Cluster hit but can't isolate param
+			results = append(results, formatVuln("Command-Injection", "GET", testURL,
+				fmt.Sprintf("cluster=%d params payload=%q — id output detected", len(cluster), rawPayload)))
+			return results
 		}
 	}
 
@@ -1206,15 +1274,15 @@ func detectCmdOutput(body string) bool {
 	return idPattern.MatchString(body)
 }
 
-// testNoSQLi uses MongoDB operator injection: param[$ne]=x should bypass auth/filter.
-// Differential: normal value vs $ne operator vs $gt operator.
-// If operator changes response body size significantly, NoSQLi confirmed.
+// testNoSQLi: cluster-first with [$ne] operator appended to param names.
+// Phase 1: cluster baseline (normal), cluster with [$ne] suffix, compare sizes.
+// Phase 2: narrow down on hit.
 func testNoSQLi(baseURL string, params []string) []string {
 	var results []string
 
-	for _, param := range params {
-		// Request 1: normal value baseline
-		normalURL := montarURLRaw(baseURL, []string{param}, "efx123")
+	for _, cluster := range chunkSlice(params, clusterSize) {
+		// Phase 1: cluster baseline
+		normalURL := montarURLRaw(baseURL, cluster, "efx123")
 		if normalURL == "" {
 			continue
 		}
@@ -1223,39 +1291,54 @@ func testNoSQLi(baseURL string, params []string) []string {
 			continue
 		}
 		normalSize := len(normalBody)
+		normalHeaders, _, _, _ := fetchFullResponse("GET", normalURL, "")
+		normalStatus := extractStatusCode(normalHeaders)
 
-		// Request 2: $ne operator (not equal) — returns all docs where field != ""
-		nePayload := url.QueryEscape("[$ne]=")
-		neURL := montarURLRaw(baseURL, []string{param + "[$ne]"}, "")
+		// Build cluster with [$ne] suffix on each param
+		neCluster := make([]string, len(cluster))
+		for i, p := range cluster {
+			neCluster[i] = p + "[$ne]"
+		}
+		neURL := montarURLRaw(baseURL, neCluster, "")
 		if neURL == "" {
 			continue
 		}
-		_, neBody, _, err := fetchFullResponse("GET", neURL, "")
+		neHeaders, neBody, _, err := fetchFullResponse("GET", neURL, "")
 		if err != nil {
 			continue
 		}
 		neSize := len(neBody)
+		neStatus := extractStatusCode(neHeaders)
 
-		// Request 3: $gt operator
-		gtURL := montarURLRaw(baseURL, []string{param + "[$gt]"}, "")
-		if gtURL == "" {
-			continue
+		// Check: 500 crash on operator
+		if neStatus == 500 && normalStatus != 500 {
+			// Phase 2: narrow down
+			for _, param := range cluster {
+				pNeURL := montarURLRaw(baseURL, []string{param + "[$ne]"}, "")
+				if pNeURL == "" {
+					continue
+				}
+				pH, _, _, _ := fetchFullResponse("GET", pNeURL, "")
+				if extractStatusCode(pH) == 500 {
+					detail := fmt.Sprintf("param=%s[$ne] | normal=%d, operator=500", param, normalStatus)
+					results = append(results, formatVuln("NoSQLi", "GET", pNeURL, detail))
+					return results
+				}
+			}
+			detail := fmt.Sprintf("cluster=%d params[$ne] | normal=%d, operator=500", len(cluster), normalStatus)
+			results = append(results, formatVuln("NoSQLi", "GET", neURL, detail))
+			return results
 		}
-		_, gtBody, _, err := fetchFullResponse("GET", gtURL, "")
-		if err != nil {
-			continue
-		}
-		gtSize := len(gtBody)
 
-		_ = nePayload
-
-		// Differential: if operator responses are significantly larger than normal, data leaked
-		sizeDiffNe := neSize - normalSize
-		sizeDiffGt := gtSize - normalSize
-
-		if sizeDiffNe > 500 || sizeDiffGt > 500 {
-			// Anti-FP: check with random bracket param — if also large, server reflects input
-			randURL := montarURLRaw(baseURL, []string{param + "[random]"}, "test")
+		// Check: size differential
+		sizeDiff := neSize - normalSize
+		if sizeDiff > 500 {
+			// Anti-FP: random bracket
+			randCluster := make([]string, len(cluster))
+			for i, p := range cluster {
+				randCluster[i] = p + "[random]"
+			}
+			randURL := montarURLRaw(baseURL, randCluster, "test")
 			if randURL != "" {
 				_, randBody, _, err := fetchFullResponse("GET", randURL, "")
 				if err == nil && (len(randBody)-normalSize) > 500 {
@@ -1263,28 +1346,28 @@ func testNoSQLi(baseURL string, params []string) []string {
 				}
 			}
 
-			detail := fmt.Sprintf("param=%s | normal=%dB, $ne=%dB(+%d), $gt=%dB(+%d)",
-				param, normalSize, neSize, sizeDiffNe, gtSize, sizeDiffGt)
-
-			// Check for MongoDB error patterns
-			bodyLower := strings.ToLower(neBody + gtBody)
-			if strings.Contains(bodyLower, "mongoerror") || strings.Contains(bodyLower, "bson") ||
-				strings.Contains(bodyLower, "castexception") || strings.Contains(bodyLower, "objectid") {
-				detail += " | MongoDB-error"
+			// Phase 2: narrow down
+			for _, param := range cluster {
+				pNormalURL := montarURLRaw(baseURL, []string{param}, "efx123")
+				pNeURL := montarURLRaw(baseURL, []string{param + "[$ne]"}, "")
+				if pNormalURL == "" || pNeURL == "" {
+					continue
+				}
+				_, pNormalBody, _, _ := fetchFullResponse("GET", pNormalURL, "")
+				_, pNeBody, _, _ := fetchFullResponse("GET", pNeURL, "")
+				pDiff := len(pNeBody) - len(pNormalBody)
+				if pDiff > 500 {
+					detail := fmt.Sprintf("param=%s | normal=%dB, $ne=%dB(+%d)", param, len(pNormalBody), len(pNeBody), pDiff)
+					bodyLower := strings.ToLower(pNeBody)
+					if strings.Contains(bodyLower, "mongoerror") || strings.Contains(bodyLower, "bson") {
+						detail += " | MongoDB-error"
+					}
+					results = append(results, formatVuln("NoSQLi", "GET", pNeURL, detail))
+					return results
+				}
 			}
 
-			results = append(results, formatVuln("NoSQLi", "GET", neURL, detail))
-			return results
-		}
-
-		// Also check: $ne with error (500) while normal is 200
-		neHeaders, _, _, _ := fetchFullResponse("GET", neURL, "")
-		neStatus := extractStatusCode(neHeaders)
-		normalHeaders, _, _, _ := fetchFullResponse("GET", normalURL, "")
-		normalStatus := extractStatusCode(normalHeaders)
-
-		if neStatus == 500 && normalStatus != 500 {
-			detail := fmt.Sprintf("param=%s[$ne] | normal=%d, operator=500 (server crash)", param, normalStatus)
+			detail := fmt.Sprintf("cluster=%d params | normal=%dB, $ne=%dB(+%d)", len(cluster), normalSize, neSize, sizeDiff)
 			results = append(results, formatVuln("NoSQLi", "GET", neURL, detail))
 			return results
 		}
