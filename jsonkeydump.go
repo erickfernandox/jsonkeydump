@@ -589,37 +589,51 @@ func testXSSScript(baseURL string, params []string) []string {
 
 func testCRLF(baseURL string, params []string) []string {
 	var results []string
-	crlfPayloads := []string{
-		"\r\nInjected-Header: efx\r\n\r\n",
-		"\r\nSet-Cookie: injected=efx\r\n",
-		"%0d%0aSet-Cookie:%20injected=efx%0d%0a",
-		"\r\nX-Injected: efx\r\n",
-		"\r\nLocation: https://evil.com\r\n",
+
+	type crlfTest struct {
+		raw      string
+		encoded  bool
+		checkHdr string
+		checkVal string
 	}
 
-	for _, rawPayload := range crlfPayloads {
-		encodedPayload := url.QueryEscape(rawPayload)
+	tests := []crlfTest{
+		{raw: "%0d%0aX-Injected:%20efx", encoded: true, checkHdr: "x-injected", checkVal: "efx"},
+		{raw: "%0d%0aSet-Cookie:%20injected=efx", encoded: true, checkHdr: "set-cookie", checkVal: "injected=efx"},
+		{raw: "%0d%0a%0d%0aInjected-Header:%20efx", encoded: true, checkHdr: "injected-header", checkVal: "efx"},
+		{raw: "%0d%0aLocation:%20https://evil.com", encoded: true, checkHdr: "location", checkVal: "https://evil.com"},
+		{raw: "\r\nX-Injected: efx", encoded: false, checkHdr: "x-injected", checkVal: "efx"},
+		{raw: "\r\nSet-Cookie: injected=efx", encoded: false, checkHdr: "set-cookie", checkVal: "injected=efx"},
+	}
 
+	for _, t := range tests {
 		for _, cluster := range chunkSlice(params, clusterSize) {
-			testURL := montarURLRaw(baseURL, cluster, encodedPayload)
-			if testURL == "" {
+			u, err := url.Parse(baseURL)
+			if err != nil {
 				continue
 			}
+			queryParts := make([]string, 0, len(cluster)+1)
+			if u.RawQuery != "" {
+				queryParts = append(queryParts, u.RawQuery)
+			}
+			for _, k := range cluster {
+				if t.encoded {
+					queryParts = append(queryParts, fmt.Sprintf("%s=%s", url.QueryEscape(k), t.raw))
+				} else {
+					queryParts = append(queryParts, fmt.Sprintf("%s=%s", url.QueryEscape(k), url.QueryEscape(t.raw)))
+				}
+			}
+			u.RawQuery = strings.Join(queryParts, "&")
+			testURL := u.String()
 
 			headersResp, _, _, err := fetchFullResponse("GET", testURL, "")
 			if err != nil {
 				continue
 			}
 
-			headersLower := strings.ToLower(headersResp)
-
-			if strings.Contains(headersLower, "injected-header: efx") ||
-				strings.Contains(headersLower, "set-cookie: injected=efx") ||
-				strings.Contains(headersLower, "x-injected: efx") ||
-				strings.Contains(headersLower, "location: https://evil.com") ||
-				strings.Contains(headersLower, "set-cookie: efx") {
+			if verifyCRLFHeader(headersResp, t.checkHdr, t.checkVal) {
 				results = append(results, formatVuln("CRLF-Injection", "GET", testURL,
-					fmt.Sprintf("header injection detected with payload: %q", rawPayload)))
+					fmt.Sprintf("injected header %s: %s with payload: %q", t.checkHdr, t.checkVal, t.raw)))
 				return results
 			}
 		}
@@ -630,11 +644,28 @@ func testCRLF(baseURL string, params []string) []string {
 		if len(exampleParams) > 10 {
 			exampleParams = exampleParams[:10]
 		}
-		exampleURL := montarURLRaw(baseURL, exampleParams, url.QueryEscape(crlfPayloads[0]))
+		exampleURL := montarURLRaw(baseURL, exampleParams, "%0d%0aX-Injected:%20efx")
 		results = append(results, formatNotVuln("CRLF-Injection", "GET", exampleURL))
 	}
 
 	return results
+}
+
+func verifyCRLFHeader(headersResp, headerName, headerValue string) bool {
+	lines := strings.Split(headersResp, "\n")
+	for _, line := range lines {
+		line = strings.TrimRight(line, "\r")
+		colonIdx := strings.Index(line, ":")
+		if colonIdx < 1 {
+			continue
+		}
+		name := strings.TrimSpace(strings.ToLower(line[:colonIdx]))
+		value := strings.TrimSpace(line[colonIdx+1:])
+		if name == headerName && strings.Contains(strings.ToLower(value), strings.ToLower(headerValue)) {
+			return true
+		}
+	}
+	return false
 }
 
 func testRedirect(baseURL string, params []string) []string {
@@ -680,6 +711,9 @@ func testLinkManip(baseURL string, params []string) []string {
 		"efxtech.com",
 	}
 
+	// Anti-FP: fetch baseline (no payload) to compare
+	baselineBody, _ := fetchBody(baseURL)
+
 	for _, currentPayload := range payloads {
 		encodedPayload := url.QueryEscape(currentPayload)
 
@@ -689,12 +723,17 @@ func testLinkManip(baseURL string, params []string) []string {
 				continue
 			}
 
-			body, err := fetchBody(testURL)
+			_, body, contentType, err := fetchFullResponse("GET", testURL, "")
 			if err != nil {
 				continue
 			}
 
-			if detectLinkInjection(body, currentPayload) {
+			// Skip JSON responses — payload in JSON data is not exploitable link manipulation
+			if strings.Contains(strings.ToLower(contentType), "application/json") {
+				continue
+			}
+
+			if detectLinkInjection(body, currentPayload, baselineBody, testURL) {
 				results = append(results, formatVuln("Link-Manipulation", "GET", testURL,
 					fmt.Sprintf("injection detected with payload: %s", currentPayload)))
 				return results
@@ -714,54 +753,124 @@ func testLinkManip(baseURL string, params []string) []string {
 	return results
 }
 
-func detectLinkInjection(body, payload string) bool {
+func detectLinkInjection(body, payload, baselineBody, testURL string) bool {
 	bodyLower := strings.ToLower(body)
 	payloadLower := strings.ToLower(payload)
+	payloadEncoded := strings.ToLower(url.QueryEscape(payload))
 
-	patterns := []string{
-		fmt.Sprintf(`src="%s`, payload),
-		fmt.Sprintf(`href="%s`, payload),
-		fmt.Sprintf(`action="%s`, payload),
-		fmt.Sprintf(`src='%s`, payload),
-		fmt.Sprintf(`href='%s`, payload),
-		fmt.Sprintf(`action='%s`, payload),
-		fmt.Sprintf(`src=%s`, payload),
-		fmt.Sprintf(`href=%s`, payload),
-		fmt.Sprintf(`action=%s`, payload),
-		fmt.Sprintf(`src = "%s`, payload),
-		fmt.Sprintf(`href = "%s`, payload),
-		fmt.Sprintf(`action = "%s`, payload),
-		fmt.Sprintf(`srcdoc="%s`, payload),
-		fmt.Sprintf(`srcdoc='%s`, payload),
-		fmt.Sprintf(`.href = "%s`, payload),
-		fmt.Sprintf(`.src = "%s`, payload),
-		fmt.Sprintf(`location = "%s`, payload),
-		fmt.Sprintf(`location.href = "%s`, payload),
-		fmt.Sprintf(`("%s")`, payload),
-		fmt.Sprintf(`('%s')`, payload),
-		fmt.Sprintf(`("%s",`, payload),
-		fmt.Sprintf(`('%s',`, payload),
-		fmt.Sprintf(`.html = "%s`, payload),
-		fmt.Sprintf(`.html = '%s`, payload),
+	// Anti-FP 1: if payload (URL-encoded form) appears in baseline, the page
+	// always contains this string — not injected by us
+	if baselineBody != "" && strings.Contains(strings.ToLower(baselineBody), payloadLower) {
+		return false
 	}
 
-	for _, pattern := range patterns {
-		if strings.Contains(bodyLower, strings.ToLower(pattern)) {
+	// Anti-FP 2: check for SPA/Inertia.js URL self-reference.
+	// Frameworks like Inertia.js store the current page URL (including query string)
+	// in data-page JSON. The payload appears URL-encoded inside a JSON string inside
+	// an HTML attribute — this is NOT an exploitable injection.
+	if isURLSelfReference(bodyLower, payloadLower, payloadEncoded, testURL) {
+		return false
+	}
+
+	// Real detection: payload must appear in an actual HTML href/src/action attribute
+	// context, NOT URL-encoded, and NOT inside a JSON string or data attribute
+	htmlAttrPatterns := []string{
+		fmt.Sprintf(`href="%s`, payloadLower),
+		fmt.Sprintf(`href='%s`, payloadLower),
+		fmt.Sprintf(`src="%s`, payloadLower),
+		fmt.Sprintf(`src='%s`, payloadLower),
+		fmt.Sprintf(`action="%s`, payloadLower),
+		fmt.Sprintf(`action='%s`, payloadLower),
+		fmt.Sprintf(`srcdoc="%s`, payloadLower),
+		fmt.Sprintf(`srcdoc='%s`, payloadLower),
+	}
+
+	for _, pattern := range htmlAttrPatterns {
+		idx := strings.Index(bodyLower, pattern)
+		if idx < 0 {
+			continue
+		}
+		// Anti-FP 3: verify this is in real HTML, not inside a JSON string or
+		// data-page attribute. Check if we're inside a data-page="..." context
+		// by looking backwards for data-page
+		contextStart := idx - 200
+		if contextStart < 0 {
+			contextStart = 0
+		}
+		context := bodyLower[contextStart:idx]
+		if strings.Contains(context, "data-page=") ||
+			strings.Contains(context, `"url":`) ||
+			strings.Contains(context, `"props":`) {
+			continue
+		}
+		return true
+	}
+
+	// JS redirect patterns (higher confidence — these actually navigate)
+	jsPatterns := []string{
+		fmt.Sprintf(`location.href = "%s`, payloadLower),
+		fmt.Sprintf(`location.href = '%s`, payloadLower),
+		fmt.Sprintf(`location = "%s`, payloadLower),
+		fmt.Sprintf(`location = '%s`, payloadLower),
+		fmt.Sprintf(`location.replace("%s`, payloadLower),
+		fmt.Sprintf(`location.replace('%s`, payloadLower),
+		fmt.Sprintf(`location.assign("%s`, payloadLower),
+		fmt.Sprintf(`location.assign('%s`, payloadLower),
+		fmt.Sprintf(`window.open("%s`, payloadLower),
+		fmt.Sprintf(`window.open('%s`, payloadLower),
+	}
+
+	for _, pattern := range jsPatterns {
+		if strings.Contains(bodyLower, pattern) {
 			return true
 		}
 	}
 
-	additionalPatterns := []string{
-		fmt.Sprintf("('href', '%s", payloadLower),
-		fmt.Sprintf("('href', \"%s", payloadLower),
-		fmt.Sprintf(".href = '%s", payloadLower),
-		fmt.Sprintf(".href = \"%s", payloadLower),
-		fmt.Sprintf("location = '%s", payloadLower),
-		fmt.Sprintf("location = \"%s", payloadLower),
+	return false
+}
+
+// isURLSelfReference detects when the payload only appears as part of the
+// current page URL stored in framework data (Inertia.js data-page, Next.js
+// __NEXT_DATA__, Nuxt __NUXT__). These frameworks serialize the full URL
+// including query string into page state — the payload is URL-encoded inside
+// a JSON string inside an HTML attribute. Not exploitable.
+func isURLSelfReference(bodyLower, payloadLower, payloadEncoded, testURL string) bool {
+	// If the raw (decoded) payload is NOT in the body but the URL-encoded
+	// version IS, it's likely just the URL being reflected in a JSON/data context
+	if !strings.Contains(bodyLower, payloadLower) && strings.Contains(bodyLower, payloadEncoded) {
+		return true
 	}
 
-	for _, pattern := range additionalPatterns {
-		if strings.Contains(bodyLower, pattern) {
+	// Check known framework patterns that store current URL
+	selfRefMarkers := []string{
+		"data-page=",    // Inertia.js
+		"__next_data__", // Next.js
+		"__nuxt__",      // Nuxt.js
+		"__initial_state__",
+	}
+
+	// If raw payload appears ONLY near a self-reference marker, it's FP
+	if strings.Contains(bodyLower, payloadLower) {
+		idx := strings.Index(bodyLower, payloadLower)
+		contextStart := idx - 500
+		if contextStart < 0 {
+			contextStart = 0
+		}
+		contextEnd := idx + len(payloadLower) + 200
+		if contextEnd > len(bodyLower) {
+			contextEnd = len(bodyLower)
+		}
+		context := bodyLower[contextStart:contextEnd]
+
+		for _, marker := range selfRefMarkers {
+			if strings.Contains(context, marker) {
+				return true
+			}
+		}
+
+		// Also check if the payload is inside a JSON "url" field
+		beforePayload := bodyLower[contextStart:idx]
+		if strings.Contains(beforePayload, `"url"`) || strings.Contains(beforePayload, `"url":`) {
 			return true
 		}
 	}
