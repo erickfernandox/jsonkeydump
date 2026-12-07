@@ -1144,7 +1144,11 @@ func testSQLi(baseURL string, params []string) []string {
 	}
 
 	if len(results) == 0 && !onlyPOC {
-		exampleURL := montarURLRaw(baseURL, params[:1], "%27")
+		exampleParams := params
+		if len(exampleParams) > 10 {
+			exampleParams = exampleParams[:10]
+		}
+		exampleURL := montarURLRaw(baseURL, exampleParams, "%27")
 		results = append(results, formatNotVuln("SQLi", "GET", exampleURL))
 	}
 
@@ -1262,7 +1266,11 @@ func testCmdInjection(baseURL string, params []string) []string {
 	}
 
 	if len(results) == 0 && !onlyPOC {
-		exampleURL := montarURLRaw(baseURL, params[:1], url.QueryEscape(payloads[0]))
+		exampleParams := params
+		if len(exampleParams) > 10 {
+			exampleParams = exampleParams[:10]
+		}
+		exampleURL := montarURLRaw(baseURL, exampleParams, url.QueryEscape(payloads[0]))
 		results = append(results, formatNotVuln("Command-Injection", "GET", exampleURL))
 	}
 
@@ -1374,7 +1382,11 @@ func testNoSQLi(baseURL string, params []string) []string {
 	}
 
 	if len(results) == 0 && !onlyPOC {
-		exampleURL := montarURLRaw(baseURL, params[:1], "[$ne]=")
+		exampleParams := params
+		if len(exampleParams) > 10 {
+			exampleParams = exampleParams[:10]
+		}
+		exampleURL := montarURLRaw(baseURL, exampleParams, "[$ne]=")
 		results = append(results, formatNotVuln("NoSQLi", "GET", exampleURL))
 	}
 
