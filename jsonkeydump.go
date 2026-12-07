@@ -504,9 +504,9 @@ func getRandomParams(params []string, count int) []string {
 
 func formatVuln(kind, method, urlStr, detail string) string {
 	if onlyPOC {
-		return fmt.Sprintf("[VULN] %s | %s", urlStr, kind)
+		return fmt.Sprintf("\033[1;31m[VULN] %s | %s\033[0m", urlStr, kind)
 	}
-	return fmt.Sprintf("Vulnerable [%s] - %s %s | %s", kind, method, urlStr, detail)
+	return fmt.Sprintf("\033[1;31mVulnerable [%s] - %s %s | %s\033[0m", kind, method, urlStr, detail)
 }
 
 func formatNotVuln(kind, method, urlStr string) string {
