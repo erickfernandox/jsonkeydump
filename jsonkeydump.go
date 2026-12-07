@@ -1281,27 +1281,29 @@ func detectCmdOutput(body string) bool {
 	return idPattern.MatchString(body)
 }
 
-// testNoSQLi: cluster-first with [$ne] operator appended to param names.
-// Phase 1: cluster baseline (normal), cluster with [$ne] suffix, compare sizes.
-// Phase 2: narrow down on hit.
+// testNoSQLi: cluster-first MongoDB operator injection.
+// Only confirms if: (1) operator response has MongoDB-specific error string,
+// OR (2) $ne response is significantly larger AND random bracket is NOT larger (strict anti-FP).
+// 500 alone is NOT enough — many servers 500 on bracket syntax without being MongoDB.
 func testNoSQLi(baseURL string, params []string) []string {
 	var results []string
 
 	for _, cluster := range chunkSlice(params, clusterSize) {
-		// Phase 1: cluster baseline
 		normalURL := montarURLRaw(baseURL, cluster, "efx123")
 		if normalURL == "" {
 			continue
 		}
-		_, normalBody, _, err := fetchFullResponse("GET", normalURL, "")
+		normalHeaders, normalBody, _, err := fetchFullResponse("GET", normalURL, "")
 		if err != nil {
 			continue
 		}
 		normalSize := len(normalBody)
-		normalHeaders, _, _, _ := fetchFullResponse("GET", normalURL, "")
 		normalStatus := extractStatusCode(normalHeaders)
+		if normalStatus == 0 {
+			continue
+		}
 
-		// Build cluster with [$ne] suffix on each param
+		// Cluster with [$ne] operator
 		neCluster := make([]string, len(cluster))
 		for i, p := range cluster {
 			neCluster[i] = p + "[$ne]"
@@ -1316,67 +1318,100 @@ func testNoSQLi(baseURL string, params []string) []string {
 		}
 		neSize := len(neBody)
 		neStatus := extractStatusCode(neHeaders)
+		neBodyLower := strings.ToLower(neBody)
 
-		// Check: 500 crash on operator
-		if neStatus == 500 && normalStatus != 500 {
-			// Phase 2: narrow down
-			for _, param := range cluster {
-				pNeURL := montarURLRaw(baseURL, []string{param + "[$ne]"}, "")
-				if pNeURL == "" {
-					continue
-				}
-				pH, _, _, _ := fetchFullResponse("GET", pNeURL, "")
-				if extractStatusCode(pH) == 500 {
-					detail := fmt.Sprintf("param=%s[$ne] | normal=%d, operator=500", param, normalStatus)
-					results = append(results, formatVuln("NoSQLi", "GET", pNeURL, detail))
-					return results
-				}
+		// Anti-FP: random bracket control — if random brackets ALSO cause same behavior, skip
+		randCluster := make([]string, len(cluster))
+		for i, p := range cluster {
+			randCluster[i] = p + "[xrandom]"
+		}
+		randURL := montarURLRaw(baseURL, randCluster, "test")
+		randSize := 0
+		randStatus := 0
+		if randURL != "" {
+			rH, rB, _, err := fetchFullResponse("GET", randURL, "")
+			if err == nil {
+				randSize = len(rB)
+				randStatus = extractStatusCode(rH)
 			}
-			detail := fmt.Sprintf("cluster=%d params[$ne] | normal=%d, operator=500", len(cluster), normalStatus)
-			results = append(results, formatVuln("NoSQLi", "GET", neURL, detail))
-			return results
 		}
 
-		// Check: size differential
-		sizeDiff := neSize - normalSize
-		if sizeDiff > 500 {
-			// Anti-FP: random bracket
-			randCluster := make([]string, len(cluster))
-			for i, p := range cluster {
-				randCluster[i] = p + "[random]"
+		// Detection 1: MongoDB-specific error strings (high confidence)
+		mongoPatterns := []string{"mongoerror", "mongosyntax", "bsontype", "bson.objectid",
+			"castexception.*objectid", "mongo query", "badvalue", "$ne", "queryfailed",
+			"command failed", "errmsg", "codename"}
+		hasMongoError := false
+		matchedPattern := ""
+		for _, pat := range mongoPatterns {
+			if strings.Contains(neBodyLower, pat) {
+				hasMongoError = true
+				matchedPattern = pat
+				break
 			}
-			randURL := montarURLRaw(baseURL, randCluster, "test")
+		}
+
+		if hasMongoError {
+			// Confirm random bracket does NOT produce same error
+			randBodyLower := strings.ToLower("")
 			if randURL != "" {
-				_, randBody, _, err := fetchFullResponse("GET", randURL, "")
-				if err == nil && (len(randBody)-normalSize) > 500 {
-					continue
-				}
+				_, rB, _, _ := fetchFullResponse("GET", randURL, "")
+				randBodyLower = strings.ToLower(rB)
 			}
-
-			// Phase 2: narrow down
-			for _, param := range cluster {
-				pNormalURL := montarURLRaw(baseURL, []string{param}, "efx123")
-				pNeURL := montarURLRaw(baseURL, []string{param + "[$ne]"}, "")
-				if pNormalURL == "" || pNeURL == "" {
-					continue
-				}
-				_, pNormalBody, _, _ := fetchFullResponse("GET", pNormalURL, "")
-				_, pNeBody, _, _ := fetchFullResponse("GET", pNeURL, "")
-				pDiff := len(pNeBody) - len(pNormalBody)
-				if pDiff > 500 {
-					detail := fmt.Sprintf("param=%s | normal=%dB, $ne=%dB(+%d)", param, len(pNormalBody), len(pNeBody), pDiff)
-					bodyLower := strings.ToLower(pNeBody)
-					if strings.Contains(bodyLower, "mongoerror") || strings.Contains(bodyLower, "bson") {
-						detail += " | MongoDB-error"
+			if !strings.Contains(randBodyLower, matchedPattern) {
+				// Phase 2: narrow param
+				for _, param := range cluster {
+					pNeURL := montarURLRaw(baseURL, []string{param + "[$ne]"}, "")
+					if pNeURL == "" {
+						continue
 					}
-					results = append(results, formatVuln("NoSQLi", "GET", pNeURL, detail))
-					return results
+					_, pB, _, _ := fetchFullResponse("GET", pNeURL, "")
+					if strings.Contains(strings.ToLower(pB), matchedPattern) {
+						detail := fmt.Sprintf("param=%s[$ne] | MongoDB-error=%q status=%d", param, matchedPattern, neStatus)
+						results = append(results, formatVuln("NoSQLi", "GET", pNeURL, detail))
+						return results
+					}
 				}
+				detail := fmt.Sprintf("cluster=%d params[$ne] | MongoDB-error=%q status=%d", len(cluster), matchedPattern, neStatus)
+				results = append(results, formatVuln("NoSQLi", "GET", neURL, detail))
+				return results
 			}
+		}
 
-			detail := fmt.Sprintf("cluster=%d params | normal=%dB, $ne=%dB(+%d)", len(cluster), normalSize, neSize, sizeDiff)
-			results = append(results, formatVuln("NoSQLi", "GET", neURL, detail))
-			return results
+		// Detection 2: size differential — STRICT: >2000B AND random bracket NOT similarly large
+		sizeDiff := neSize - normalSize
+		if sizeDiff > 2000 && normalStatus != 500 {
+			randDiff := randSize - normalSize
+			if randDiff < 500 {
+				// Phase 2: narrow param
+				for _, param := range cluster {
+					pNormalURL := montarURLRaw(baseURL, []string{param}, "efx123")
+					pNeURL := montarURLRaw(baseURL, []string{param + "[$ne]"}, "")
+					if pNormalURL == "" || pNeURL == "" {
+						continue
+					}
+					_, pNB, _, _ := fetchFullResponse("GET", pNormalURL, "")
+					_, pNeB, _, _ := fetchFullResponse("GET", pNeURL, "")
+					pDiff := len(pNeB) - len(pNB)
+					if pDiff > 2000 {
+						detail := fmt.Sprintf("param=%s | normal=%dB, $ne=%dB(+%d)", param, len(pNB), len(pNeB), pDiff)
+						results = append(results, formatVuln("NoSQLi", "GET", pNeURL, detail))
+						return results
+					}
+				}
+				detail := fmt.Sprintf("cluster=%d params | normal=%dB, $ne=%dB(+%d), random=%dB(+%d)",
+					len(cluster), normalSize, neSize, sizeDiff, randSize, randDiff)
+				results = append(results, formatVuln("NoSQLi", "GET", neURL, detail))
+				return results
+			}
+		}
+
+		// Detection 3: 500 crash ONLY if random bracket does NOT also crash (strict)
+		if neStatus == 500 && normalStatus != 500 && randStatus != 500 {
+			if hasMongoError {
+				// Already handled above
+				continue
+			}
+			// 500 without MongoDB error = NOT confirmed, skip (too many FPs)
 		}
 	}
 
@@ -1392,71 +1427,99 @@ func testNoSQLi(baseURL string, params []string) []string {
 	return results
 }
 
-// testProtoPollution injects __proto__[polluted]=efx and constructor[prototype][polluted]=efx.
-// Checks if "polluted" or "efx" appears in response where it wasn't before (baseline comparison).
+// testProtoPollution: strict detection.
+// Only confirms if marker appears in JSON keys/properties (not just reflected as param value),
+// OR if __proto__ causes 500 but random bracket does NOT.
 func testProtoPollution(baseURL string, params []string) []string {
 	var results []string
 
-	marker := "efxpolluted" + fmt.Sprintf("%d", rand.Intn(9999))
+	marker := fmt.Sprintf("efxpp%d", rand.Intn(99999))
+
+	// Get baseline
+	baseHeaders, baselineBody, _, err := fetchFullResponse("GET", baseURL, "")
+	if err != nil {
+		return results
+	}
+	baseStatus := extractStatusCode(baseHeaders)
 
 	payloads := []struct {
 		paramSuffix string
 		label       string
 	}{
-		{"__proto__[polluted]", "__proto__"},
-		{"constructor[prototype][polluted]", "constructor.prototype"},
-		{"__proto__.polluted", "__proto__-dot"},
-		{"constructor.prototype.polluted", "constructor-dot"},
+		{"__proto__[" + marker + "]", "__proto__"},
+		{"constructor[prototype][" + marker + "]", "constructor.prototype"},
 	}
-
-	// Get baseline
-	_, baselineBody, _, err := fetchFullResponse("GET", baseURL, "")
-	if err != nil {
-		return results
-	}
-	baselineLower := strings.ToLower(baselineBody)
 
 	for _, pp := range payloads {
-		testURL := montarURLRaw(baseURL, []string{pp.paramSuffix}, url.QueryEscape(marker))
+		testURL := montarURLRaw(baseURL, []string{pp.paramSuffix}, "efxval")
 		if testURL == "" {
 			continue
 		}
 
-		_, body, _, err := fetchFullResponse("GET", testURL, "")
+		testHeaders, body, _, err := fetchFullResponse("GET", testURL, "")
 		if err != nil {
 			continue
 		}
-
+		testStatus := extractStatusCode(testHeaders)
 		bodyLower := strings.ToLower(body)
 
-		// Check if marker appears in response but NOT in baseline
-		if strings.Contains(bodyLower, marker) && !strings.Contains(baselineLower, marker) {
-			// Anti-FP: check if it's just reflected as parameter (input reflection)
-			// Real prototype pollution changes OTHER properties in the response
-			// Count occurrences: if marker appears only in what looks like our param echo, skip
-			markerCount := strings.Count(bodyLower, marker)
-			paramEcho := strings.Count(bodyLower, "polluted")
-
-			if markerCount > 1 || paramEcho > 2 {
-				results = append(results, formatVuln("Prototype-Pollution", "GET", testURL,
-					fmt.Sprintf("technique=%s marker=%s appeared %dx in response (baseline=0)", pp.label, marker, markerCount)))
-				return results
+		// Detection 1: marker appears as JSON KEY in response (not just value reflection)
+		// Real prototype pollution: {"existingKey":"val","efxpp12345":"efxval"} — marker is a KEY
+		// False positive: param echo shows __proto__[efxpp12345]=efxval in URL/input reflection
+		keyPattern := fmt.Sprintf(`"%s"`, marker)
+		if strings.Contains(body, keyPattern) && !strings.Contains(baselineBody, keyPattern) {
+			// Anti-FP: use different marker, check if that also appears (= generic reflection)
+			marker2 := fmt.Sprintf("efxpp%d", rand.Intn(99999)+100000)
+			testURL2 := montarURLRaw(baseURL, []string{pp.paramSuffix[:strings.Index(pp.paramSuffix, "[")+1] + marker2 + "]"}, "efxval2")
+			if testURL2 != "" {
+				_, body2, _, _ := fetchFullResponse("GET", testURL2, "")
+				keyPattern2 := fmt.Sprintf(`"%s"`, marker2)
+				if strings.Contains(body2, keyPattern2) {
+					results = append(results, formatVuln("Prototype-Pollution", "GET", testURL,
+						fmt.Sprintf("technique=%s marker=%q injected as JSON key (confirmed with 2 markers)", pp.label, marker)))
+					return results
+				}
 			}
 		}
 
-		// Also check: does adding __proto__ cause 500 (crash = server-side proto pollution)
-		headers, _, _, _ := fetchFullResponse("GET", testURL, "")
-		status := extractStatusCode(headers)
-		if status == 500 {
-			normalURL := montarURLRaw(baseURL, []string{"normal"}, "test")
-			normalHeaders, _, _, _ := fetchFullResponse("GET", normalURL, "")
-			normalStatus := extractStatusCode(normalHeaders)
-			if normalStatus != 500 {
-				results = append(results, formatVuln("Prototype-Pollution", "GET", testURL,
-					fmt.Sprintf("technique=%s caused 500 (normal=%d) — server-side crash", pp.label, normalStatus)))
-				return results
+		// Detection 2: 500 crash — strict: random bracket must NOT crash
+		if testStatus == 500 && baseStatus != 500 {
+			// Control: random bracket param
+			controlURL := montarURLRaw(baseURL, []string{"xrandomctl[test]"}, "efxval")
+			if controlURL != "" {
+				cH, _, _, _ := fetchFullResponse("GET", controlURL, "")
+				cStatus := extractStatusCode(cH)
+				if cStatus != 500 {
+					// __proto__ specifically crashes but random bracket does not
+					results = append(results, formatVuln("Prototype-Pollution", "GET", testURL,
+						fmt.Sprintf("technique=%s caused 500 (normal=%d, random_bracket=%d)", pp.label, baseStatus, cStatus)))
+					return results
+				}
 			}
 		}
+
+		// Detection 3: response body significantly different (new JSON properties injected)
+		// Only if body is JSON-like and new keys appeared
+		if strings.HasPrefix(strings.TrimSpace(body), "{") || strings.HasPrefix(strings.TrimSpace(body), "[") {
+			baseKeys := countJSONKeys(baselineBody)
+			testKeys := countJSONKeys(body)
+			if testKeys > baseKeys+2 {
+				// Anti-FP: control with random bracket
+				controlURL := montarURLRaw(baseURL, []string{"xrandomctl[test]"}, "efxval")
+				if controlURL != "" {
+					_, cBody, _, _ := fetchFullResponse("GET", controlURL, "")
+					controlKeys := countJSONKeys(cBody)
+					if controlKeys <= baseKeys+1 {
+						results = append(results, formatVuln("Prototype-Pollution", "GET", testURL,
+							fmt.Sprintf("technique=%s JSON keys: baseline=%d, injected=%d, control=%d",
+								pp.label, baseKeys, testKeys, controlKeys)))
+						return results
+					}
+				}
+			}
+		}
+
+		_ = bodyLower
 	}
 
 	if len(results) == 0 && !onlyPOC {
@@ -1465,6 +1528,11 @@ func testProtoPollution(baseURL string, params []string) []string {
 	}
 
 	return results
+}
+
+func countJSONKeys(body string) int {
+	re := regexp.MustCompile(`"[a-zA-Z_][a-zA-Z0-9_]{0,40}"\s*:`)
+	return len(re.FindAllString(body, -1))
 }
 
 
